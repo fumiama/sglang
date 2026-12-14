@@ -488,6 +488,9 @@ class GDNKernelDispatcher:
         self.supports_fused_proj_conv_decode = (
             self.decode_kernel.supports_fused_proj_conv_decode
         )
+        self.fused_proj_conv_decode_max_batch_size = (
+            self.decode_kernel.fused_proj_conv_decode_max_batch_size
+        )
 
         rank0_log(
             f"GDN kernel dispatcher: decode={self.decode_kernel.__class__.__name__}, "
@@ -504,11 +507,6 @@ class GDNKernelDispatcher:
     @property
     def extend_honors_slot_pitch(self) -> bool:
         return self.extend_kernel.extend_honors_slot_pitch
-
-    def can_use_fused_proj_conv_decode(self, **kwargs) -> bool:
-        if not self.supports_fused_proj_conv_decode:
-            return False
-        return self.decode_kernel.can_use_fused_proj_conv_decode(**kwargs)
 
     def fused_proj_conv_decode(
         self,
@@ -1126,24 +1124,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     "(projected_qkvz, projected_ba)"
                 )
             projected_qkvz, projected_ba = mixed_qkv
+            max_batch_size = (
+                self.kernel_dispatcher.fused_proj_conv_decode_max_batch_size
+            )
             if (
                 self.kernel_dispatcher.supports_fused_proj_conv_decode
                 and replayssm_write_pos is None
-                and self.kernel_dispatcher.can_use_fused_proj_conv_decode(
-                    projected_qkvz=projected_qkvz,
-                    projected_ba=projected_ba,
-                    conv_weights=layer.conv_weights,
-                    conv_bias=layer.bias,
-                    activation=layer.activation,
-                    A_log=layer.A_log,
-                    dt_bias=layer.dt_bias,
-                    ssm_states=ssm_states,
-                    cache_indices=cache_indices,
-                    query_start_loc=query_start_loc,
-                    num_k_heads=layer.num_k_heads,
-                    num_v_heads=layer.num_v_heads,
-                    head_k_dim=layer.head_k_dim,
-                    head_v_dim=layer.head_v_dim,
+                and (
+                    max_batch_size is None or projected_qkvz.shape[0] <= max_batch_size
                 )
             ):
                 core_attn_out, z = self.kernel_dispatcher.fused_proj_conv_decode(

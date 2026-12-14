@@ -189,8 +189,8 @@ _qknorm_use_alt_stream = _is_cuda or (
     get_bool_env_var("SGLANG_QK_NORM_ALT_STREAM", "False") and _hip_use_alt_stream
 )
 _gdn_decode_fused_proj_conv = (
-    _is_cuda and envs.SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV.get()
-)
+    _is_cuda or _is_xpu
+) and envs.SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV.get()
 _gdn_online_mxfp4 = (
     ("in_proj_qkvz", "out_proj")
     if envs.SGLANG_ROCM_GDN_ONLINE_MXFP4.get() and _use_aiter and _is_gfx95
@@ -517,11 +517,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             quant_config=quant_config,
             parallel_group=parallel_group,
             prefix=add_prefix("out_proj", prefix),
-        )
-        linear_attn_backends = get_model().linear_attn_backends if _is_xpu else None
-        self._use_xpu_fused_gdn_decode = (
-            linear_attn_backends is not None
-            and linear_attn_backends.decode.is_intel_xpu()
         )
 
         if _gdn_online_mxfp4 and config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES:
@@ -1009,24 +1004,30 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         use_strided_prefill_z = False
         packed_verify = False
+        strided_verify = False
         if forward_batch.forward_mode.is_target_verify():
             from sglang.srt.model_executor.forward_context import get_attn_backend
 
             backend = get_attn_backend()
             backend = getattr(backend, "linear_attn_backend", backend)
             packed_verify = getattr(backend, "supports_packed_verify", False)
+            strided_verify = backend._use_strided_target_verify_qkv
         use_fused_proj_conv = (
             (
-                (_gdn_decode_fused_proj_conv or self._use_xpu_fused_gdn_decode)
-                and forward_batch.forward_mode.is_decode()
+                _gdn_decode_fused_proj_conv
+                and (forward_batch.forward_mode.is_decode() or packed_verify)
             )
-            or (_gdn_decode_fused_proj_conv and packed_verify)
-        ) and (
-            isinstance(projected_states_qkvz, torch.Tensor)
+            and isinstance(projected_states_qkvz, torch.Tensor)
             and isinstance(projected_states_ba, torch.Tensor)
         )
         use_fused_contiguous_unpack = (
             self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
+        )
+        use_strided_target_verify = (
+            strided_verify
+            and forward_batch.forward_mode.is_target_verify()
+            and isinstance(projected_states_qkvz, torch.Tensor)
+            and isinstance(projected_states_ba, torch.Tensor)
         )
         if use_fused_proj_conv:
             # GDN owns indexed Conv1D state and the safe unpack/Conv boundary;
@@ -1049,7 +1050,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             ) and forward_batch.logical_forward_mode.is_extend_without_speculative()
             split_fn = (
                 qwen3_5_gdn_prefill_projection_views
-                if use_strided_prefill_z
+                if use_strided_prefill_z or use_strided_target_verify
                 else fused_qkvzba_split_reshape_cat_contiguous
             )
             mixed_qkv, z, b, a = split_fn(
