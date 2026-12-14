@@ -1,5 +1,5 @@
 import torch
-from sgl_kernel import gated_delta_rule, gated_delta_rule_verify, gdn_attention
+from sgl_kernel import gated_delta_rule, gated_delta_rule_verify
 from sgl_kernel.mamba import causal_conv1d_update_verify_xpu, causal_conv1d_update_xpu
 
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
@@ -55,12 +55,12 @@ class XpuGDNKernel(TritonGDNKernel):
 
     supports_packed_decode = False
     supports_fused_proj_conv_decode = True
-    supports_strided_target_verify_qkv = False
+    supports_strided_target_verify_qkv = True
     defers_prefill_gates = True
 
     @staticmethod
     def _tokens(x: torch.Tensor) -> torch.Tensor:
-        return x.reshape(-1, x.shape[-2], x.shape[-1]).contiguous()
+        return x.reshape(-1, x.shape[-2], x.shape[-1])
 
     @staticmethod
     def can_use_fused_proj_conv_decode(
@@ -133,10 +133,16 @@ class XpuGDNKernel(TritonGDNKernel):
         query_start_loc: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         num_decodes = projected_qkvz.shape[0]
-        core_attn_out = projected_qkvz.new_empty((num_decodes, num_v_heads, head_v_dim))
-        z = projected_qkvz.new_empty((num_decodes, num_v_heads, head_v_dim))
-        # Padded graph replays carry -1 slots; gated_delta_rule does not guard
-        # negative state indices when addressing ssm_states.
+        q_dim = num_k_heads * head_k_dim
+        k_dim = q_dim
+        v_dim = num_v_heads * head_v_dim
+        mixed_qkv = projected_qkvz[:, : q_dim + k_dim + v_dim]
+        z = projected_qkvz[:, q_dim + k_dim + v_dim :].view(
+            num_decodes, num_v_heads, head_v_dim
+        )
+        b = projected_ba[:, :num_v_heads]
+        a = projected_ba[:, num_v_heads:]
+
         state_idx = cache_indices[:num_decodes].to(torch.int32).clamp(min=0)
         if not state_idx.is_contiguous():
             state_idx = state_idx.contiguous()
@@ -144,36 +150,34 @@ class XpuGDNKernel(TritonGDNKernel):
         if not query_start_loc_i32.is_contiguous():
             query_start_loc_i32 = query_start_loc_i32.contiguous()
 
-        gdn_attention(
-            core_attn_out,
-            z,
-            projected_qkvz,
-            projected_ba,
-            num_k_heads,
-            num_v_heads,
-            head_k_dim,
-            head_v_dim,
-            conv_states.transpose(1, 2),
-            ssm_states,
+        causal_conv1d_update_xpu(
+            mixed_qkv,
+            conv_states,
             conv_weights,
             conv_bias,
             activation,
+            conv_state_indices=state_idx,
+        )
+        query = mixed_qkv[:, :q_dim].view(num_decodes, num_k_heads, head_k_dim)
+        key = mixed_qkv[:, q_dim : q_dim + k_dim].view(
+            num_decodes, num_k_heads, head_k_dim
+        )
+        value = mixed_qkv[:, q_dim + k_dim :].view(num_decodes, num_v_heads, head_v_dim)
+        core_attn_out = value.new_empty(value.shape)
+        gated_delta_rule(
+            core_attn_out,
+            query,
+            key,
+            value,
+            b,
+            a,
             A_log,
             dt_bias,
-            0,  # num_prefills
-            num_decodes,
-            0,  # num_spec_decodes
-            None,  # has_initial_state: plain decode always loads initial state
+            ssm_states,
             query_start_loc_i32,
-            None,  # non_spec_token_indx
             state_idx,
-            None,  # spec_query_start_loc
-            None,  # spec_token_indx
-            None,  # spec_state_indices_tensor
-            None,  # num_accepted_tokens
-            num_decodes,
-            1,  # tp_size: heads are already sharded per TP rank
-            True,  # reorder_input
+            num_prefills=0,
+            num_decodes=num_decodes,
         )
         return core_attn_out, z
 

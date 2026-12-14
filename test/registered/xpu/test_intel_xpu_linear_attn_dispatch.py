@@ -22,6 +22,7 @@ from sglang.srt.layers.attention.linear.kernels import gdn_xpu
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.linear.kernels.gdn_xpu import XpuGDNKernel
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
+from sglang.srt.models.qwen3_5 import _xpu_target_verify_projection_views
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -327,10 +328,51 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
         self.assertEqual(seeds.tolist(), [4, 0, 0])
         self.assertEqual(indices.tolist(), [4, -1, -1, -1])
 
+    def test_target_verify_projection_uses_strided_views(self):
+        num_tokens, num_v_heads, head_v_dim, qkv_dim = 12, 8, 4, 48
+        projected_qkvz = torch.arange(
+            num_tokens * (qkv_dim + num_v_heads * head_v_dim), dtype=torch.float32
+        ).reshape(num_tokens, qkv_dim + num_v_heads * head_v_dim)
+        projected_ba = torch.arange(
+            num_tokens * 2 * num_v_heads, dtype=torch.float32
+        ).reshape(num_tokens, 2 * num_v_heads)
+
+        mixed_qkv, z, b, a = _xpu_target_verify_projection_views(
+            projected_qkvz,
+            projected_ba,
+            num_v_heads=num_v_heads,
+            head_v_dim=head_v_dim,
+            qkv_dim=qkv_dim,
+        )
+
+        self.assertEqual(mixed_qkv.shape, (num_tokens, qkv_dim))
+        self.assertEqual(mixed_qkv.stride(0), qkv_dim + num_v_heads * head_v_dim)
+        self.assertEqual(z.shape, (num_tokens, num_v_heads, head_v_dim))
+        self.assertEqual(b.stride(0), 2 * num_v_heads)
+        self.assertEqual(a.stride(0), 2 * num_v_heads)
+        self.assertEqual(
+            mixed_qkv.untyped_storage().data_ptr(),
+            projected_qkvz.untyped_storage().data_ptr(),
+        )
+        self.assertEqual(
+            b.untyped_storage().data_ptr(), projected_ba.untyped_storage().data_ptr()
+        )
+        self.assertEqual(
+            a.untyped_storage().data_ptr(), projected_ba.untyped_storage().data_ptr()
+        )
+
+        query = mixed_qkv[:, :24].view(1, num_tokens, 2, 12)
+        query_tokens = XpuGDNKernel._tokens(query)
+        self.assertEqual(query_tokens.stride(0), mixed_qkv.stride(0))
+        self.assertEqual(
+            query_tokens.untyped_storage().data_ptr(),
+            projected_qkvz.untyped_storage().data_ptr(),
+        )
+
     def test_sycl_prefill_defers_gates_and_fallback_computes_them(self):
         kernel = XpuGDNKernel()
         self.assertTrue(kernel.defers_prefill_gates)
-        self.assertFalse(kernel.supports_strided_target_verify_qkv)
+        self.assertTrue(kernel.supports_strided_target_verify_qkv)
         q = k = v = torch.zeros(1, 100, 1, 2)
         indices = torch.tensor([0], dtype=torch.int32)
         starts = torch.tensor([0, 100], dtype=torch.int32)
@@ -393,7 +435,7 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
                     self.assertIs(kwargs["conv_states"], state)
                     self.assertIs(kwargs["cache_indices"], indices)
 
-    def test_fused_proj_conv_decode_calls_gdn_attention_and_clamps_indices(self):
+    def test_fused_proj_conv_decode_uses_strided_standalone_ops(self):
         kernel = XpuGDNKernel()
         self.assertTrue(kernel.supports_fused_proj_conv_decode)
         num_decodes = 3
@@ -437,7 +479,10 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
             kernel.can_use_fused_proj_conv_decode(**{**common, "activation": "relu"})
         )
 
-        with patch.object(gdn_xpu, "gdn_attention") as fused:
+        with (
+            patch.object(gdn_xpu, "causal_conv1d_update_xpu") as conv,
+            patch.object(gdn_xpu, "gated_delta_rule") as recurrent,
+        ):
             out, z = kernel.fused_proj_conv_decode(
                 projected_qkvz,
                 projected_ba,
@@ -458,19 +503,25 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
 
         self.assertEqual(out.shape, (num_decodes, num_v_heads, head_v_dim))
         self.assertEqual(z.shape, (num_decodes, num_v_heads, head_v_dim))
-        fused.assert_called_once()
-        args = fused.call_args.args
-        self.assertEqual(args[8].shape, (5, 3, conv_dim))
-        self.assertEqual(args[15], 0)
-        self.assertEqual(args[16], num_decodes)
-        self.assertEqual(args[17], 0)
-        self.assertIsNone(args[18])
-        self.assertEqual(args[21].tolist(), [2, 0, 0])
-        self.assertEqual(args[21].dtype, torch.int32)
+        conv.assert_called_once()
+        recurrent.assert_called_once()
+        conv_args = conv.call_args.args
+        self.assertEqual(conv_args[0].shape, (num_decodes, conv_dim))
+        self.assertFalse(conv_args[0].is_contiguous())
+        self.assertEqual(
+            conv_args[0].untyped_storage().data_ptr(),
+            projected_qkvz.untyped_storage().data_ptr(),
+        )
+        self.assertEqual(conv_args[1].shape, (5, conv_dim, 3))
+        recurrent_args = recurrent.call_args.args
+        self.assertEqual(recurrent_args[1].stride(0), qkvz_dim)
+        self.assertEqual(recurrent_args[10].tolist(), [2, 0, 0])
+        self.assertEqual(recurrent_args[10].dtype, torch.int32)
+        self.assertEqual(
+            recurrent_args[4].untyped_storage().data_ptr(),
+            projected_ba.untyped_storage().data_ptr(),
+        )
         self.assertEqual(indices.tolist(), [2, -1, -1])
-        self.assertEqual(args[26], num_decodes)
-        self.assertEqual(args[27], 1)
-        self.assertTrue(args[28])
 
     def test_forward_decode_dispatches_xpu_fused_proj_conv(self):
         backend = object.__new__(GDNAttnBackend)
@@ -527,7 +578,10 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
         )
         batch = SimpleNamespace()
 
-        with patch.object(gdn_xpu, "gdn_attention") as fused:
+        with (
+            patch.object(gdn_xpu, "causal_conv1d_update_xpu") as conv,
+            patch.object(gdn_xpu, "gated_delta_rule") as recurrent,
+        ):
             out, z = backend.forward_decode(
                 layer,
                 batch,
@@ -538,7 +592,8 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
 
         self.assertEqual(out.shape, (num_decodes, num_v_heads, head_v_dim))
         self.assertEqual(z.shape, (num_decodes, num_v_heads, head_v_dim))
-        fused.assert_called_once()
+        conv.assert_called_once()
+        recurrent.assert_called_once()
         backend._track_mamba_state_decode.assert_called_once()
 
 
