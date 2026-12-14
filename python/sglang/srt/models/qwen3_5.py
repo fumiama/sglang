@@ -518,6 +518,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             parallel_group=parallel_group,
             prefix=add_prefix("out_proj", prefix),
         )
+        linear_attn_backends = get_model().linear_attn_backends if _is_xpu else None
+        self._use_xpu_fused_gdn_decode = (
+            linear_attn_backends is not None
+            and linear_attn_backends.decode.is_intel_xpu()
+        )
 
         if _gdn_online_mxfp4 and config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES:
             from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
@@ -1011,9 +1016,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             backend = getattr(backend, "linear_attn_backend", backend)
             packed_verify = getattr(backend, "supports_packed_verify", False)
         use_fused_proj_conv = (
-            _gdn_decode_fused_proj_conv
-            and (forward_batch.forward_mode.is_decode() or packed_verify)
-            and isinstance(projected_states_qkvz, torch.Tensor)
+            (
+                (_gdn_decode_fused_proj_conv or self._use_xpu_fused_gdn_decode)
+                and forward_batch.forward_mode.is_decode()
+            )
+            or (_gdn_decode_fused_proj_conv and packed_verify)
+        ) and (
+            isinstance(projected_states_qkvz, torch.Tensor)
             and isinstance(projected_states_ba, torch.Tensor)
         )
         use_fused_contiguous_unpack = (

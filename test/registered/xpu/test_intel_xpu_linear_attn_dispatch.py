@@ -393,6 +393,154 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
                     self.assertIs(kwargs["conv_states"], state)
                     self.assertIs(kwargs["cache_indices"], indices)
 
+    def test_fused_proj_conv_decode_calls_gdn_attention_and_clamps_indices(self):
+        kernel = XpuGDNKernel()
+        self.assertTrue(kernel.supports_fused_proj_conv_decode)
+        num_decodes = 3
+        num_k_heads, num_v_heads = 2, 4
+        head_k_dim, head_v_dim = 4, 8
+        qkvz_dim = num_k_heads * (
+            2 * head_k_dim + 2 * head_v_dim * (num_v_heads // num_k_heads)
+        )
+        conv_dim = num_k_heads * head_k_dim * 2 + num_v_heads * head_v_dim
+        projected_qkvz = torch.zeros(num_decodes, qkvz_dim)
+        projected_ba = torch.zeros(num_decodes, 2 * num_v_heads)
+        conv_states = torch.zeros(5, conv_dim, 3)
+        ssm_states = torch.zeros(5, num_v_heads, head_v_dim, head_k_dim)
+        conv_weights = torch.zeros(conv_dim, 4)
+        A_log = torch.zeros(num_v_heads)
+        dt_bias = torch.zeros(num_v_heads)
+        indices = torch.tensor([2, -1, -1], dtype=torch.int32)
+        starts = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+
+        common = dict(
+            projected_qkvz=projected_qkvz,
+            projected_ba=projected_ba,
+            conv_weights=conv_weights,
+            conv_bias=None,
+            activation="silu",
+            A_log=A_log,
+            dt_bias=dt_bias,
+            ssm_states=ssm_states,
+            cache_indices=indices,
+            query_start_loc=starts,
+            num_k_heads=num_k_heads,
+            num_v_heads=num_v_heads,
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+        )
+        self.assertTrue(kernel.can_use_fused_proj_conv_decode(**common))
+        self.assertFalse(
+            kernel.can_use_fused_proj_conv_decode(**{**common, "query_start_loc": None})
+        )
+        self.assertFalse(
+            kernel.can_use_fused_proj_conv_decode(**{**common, "activation": "relu"})
+        )
+
+        with patch.object(gdn_xpu, "gdn_attention") as fused:
+            out, z = kernel.fused_proj_conv_decode(
+                projected_qkvz,
+                projected_ba,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+                conv_weights=conv_weights,
+                conv_bias=None,
+                activation="silu",
+                A_log=A_log,
+                dt_bias=dt_bias,
+                num_k_heads=num_k_heads,
+                num_v_heads=num_v_heads,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                cache_indices=indices,
+                query_start_loc=starts,
+            )
+
+        self.assertEqual(out.shape, (num_decodes, num_v_heads, head_v_dim))
+        self.assertEqual(z.shape, (num_decodes, num_v_heads, head_v_dim))
+        fused.assert_called_once()
+        args = fused.call_args.args
+        self.assertEqual(args[8].shape, (5, 3, conv_dim))
+        self.assertEqual(args[15], 0)
+        self.assertEqual(args[16], num_decodes)
+        self.assertEqual(args[17], 0)
+        self.assertIsNone(args[18])
+        self.assertEqual(args[21].tolist(), [2, 0, 0])
+        self.assertEqual(args[21].dtype, torch.int32)
+        self.assertEqual(indices.tolist(), [2, -1, -1])
+        self.assertEqual(args[26], num_decodes)
+        self.assertEqual(args[27], 1)
+        self.assertTrue(args[28])
+
+    def test_forward_decode_dispatches_xpu_fused_proj_conv(self):
+        backend = object.__new__(GDNAttnBackend)
+        with patch.object(gdn_backend, "is_xpu", return_value=True):
+            backend.kernel_dispatcher = GDNKernelDispatcher(
+                LinearAttnKernelBackend.INTEL_XPU,
+                LinearAttnKernelBackend.TRITON,
+                LinearAttnKernelBackend.TRITON,
+            )
+        self.assertTrue(backend.kernel_dispatcher.supports_fused_proj_conv_decode)
+
+        num_decodes = 2
+        num_k_heads, num_v_heads = 2, 4
+        head_k_dim, head_v_dim = 4, 8
+        qkvz_dim = num_k_heads * (
+            2 * head_k_dim + 2 * head_v_dim * (num_v_heads // num_k_heads)
+        )
+        conv_dim = num_k_heads * head_k_dim * 2 + num_v_heads * head_v_dim
+        projected_qkvz = torch.zeros(num_decodes, qkvz_dim)
+        projected_ba = torch.zeros(num_decodes, 2 * num_v_heads)
+        conv_states = torch.zeros(4, conv_dim, 3)
+        ssm_states = torch.zeros(4, num_v_heads, head_v_dim, head_k_dim)
+        layer_cache = SimpleNamespace(
+            conv=(conv_states,),
+            temporal=ssm_states,
+            replayssm_d=None,
+            replayssm_k=None,
+            replayssm_g=None,
+        )
+        backend.state_layer_cache = Mock(return_value=layer_cache)
+        backend._track_mamba_state_decode = Mock()
+        backend.forward_metadata = SimpleNamespace(
+            query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+            mamba_cache_indices=torch.tensor([1, 3], dtype=torch.int32),
+            replayssm_write_pos=None,
+            replayssm_force_flush=None,
+        )
+        layer = SimpleNamespace(
+            layer_id=0,
+            num_q_heads=num_k_heads,
+            num_k_heads=num_k_heads,
+            num_v_heads=num_v_heads,
+            head_q_dim=head_k_dim,
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            q_dim=num_k_heads * head_k_dim,
+            k_dim=num_k_heads * head_k_dim,
+            v_dim=num_v_heads * head_v_dim,
+            conv_weights=torch.zeros(conv_dim, 4),
+            bias=None,
+            activation="silu",
+            A_log=torch.zeros(num_v_heads),
+            dt_bias=torch.zeros(num_v_heads),
+        )
+        batch = SimpleNamespace()
+
+        with patch.object(gdn_xpu, "gdn_attention") as fused:
+            out, z = backend.forward_decode(
+                layer,
+                batch,
+                (projected_qkvz, projected_ba),
+                projected_ba,
+                projected_ba,
+            )
+
+        self.assertEqual(out.shape, (num_decodes, num_v_heads, head_v_dim))
+        self.assertEqual(z.shape, (num_decodes, num_v_heads, head_v_dim))
+        fused.assert_called_once()
+        backend._track_mamba_state_decode.assert_called_once()
+
 
 class TestIntelXpuKDADispatch(CustomTestCase):
     def test_intel_xpu_is_not_a_supported_kda_backend(self):
