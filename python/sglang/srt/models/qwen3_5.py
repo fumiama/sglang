@@ -304,6 +304,23 @@ if _is_npu:
     )
 
 
+def _xpu_target_verify_projection_views(
+    projected_states_qkvz: torch.Tensor,
+    projected_states_ba: torch.Tensor,
+    *,
+    num_v_heads: int,
+    head_v_dim: int,
+    qkv_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    mixed_qkv = projected_states_qkvz[:, :qkv_dim]
+    z = projected_states_qkvz[:, qkv_dim:].reshape(
+        projected_states_qkvz.shape[0], num_v_heads, head_v_dim
+    )
+    b = projected_states_ba[:, :num_v_heads]
+    a = projected_states_ba[:, num_v_heads:]
+    return mixed_qkv, z, b, a
+
+
 def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
     quant_method = getattr(linear, "quant_method", None)
     return quant_method.__class__.__name__ == "Fp8LinearMethod" and (
@@ -1023,7 +1040,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         use_fused_contiguous_unpack = (
             self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
         )
-        if use_fused_proj_conv:
+        use_xpu_strided_target_verify = (
+            self._use_xpu_fused_gdn_decode
+            and forward_batch.forward_mode.is_target_verify()
+            and isinstance(projected_states_qkvz, torch.Tensor)
+            and isinstance(projected_states_ba, torch.Tensor)
+        )
+        if use_xpu_strided_target_verify:
+            mixed_qkv, z, b, a = _xpu_target_verify_projection_views(
+                projected_states_qkvz,
+                projected_states_ba,
+                num_v_heads=self.attn.num_v_heads,
+                head_v_dim=self.attn.head_v_dim,
+                qkv_dim=self.attn.q_dim + self.attn.k_dim + self.attn.v_dim,
+            )
+        elif use_fused_proj_conv:
             # GDN owns indexed Conv1D state and the safe unpack/Conv boundary;
             # it replaces these temporary B/A placeholders before recurrence.
             mixed_qkv = (projected_states_qkvz, projected_states_ba)
