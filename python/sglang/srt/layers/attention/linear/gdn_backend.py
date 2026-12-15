@@ -501,19 +501,12 @@ class GDNKernelDispatcher:
         self.supports_packed_decode = getattr(
             self.decode_kernel, "supports_packed_decode", False
         )
-        self.supports_fused_proj_conv_decode = (
-            self.decode_kernel.supports_fused_proj_conv_decode
-        )
-        self.fused_proj_conv_decode_max_batch_size = (
-            self.decode_kernel.fused_proj_conv_decode_max_batch_size
-        )
 
         rank0_log(
             f"GDN kernel dispatcher: decode={self.decode_kernel.__class__.__name__}, "
             f"extend={self.extend_kernel.__class__.__name__}, "
             f"verify={self.verify_kernel.__class__.__name__} "
-            f"packed_decode={self.supports_packed_decode} "
-            f"fused_proj_conv_decode={self.supports_fused_proj_conv_decode}"
+            f"packed_decode={self.supports_packed_decode}"
         )
 
     @property
@@ -523,18 +516,6 @@ class GDNKernelDispatcher:
     @property
     def extend_honors_slot_pitch(self) -> bool:
         return self.extend_kernel.extend_honors_slot_pitch
-
-    def fused_proj_conv_decode(
-        self,
-        projected_qkvz: torch.Tensor,
-        projected_ba: torch.Tensor,
-        **kwargs,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        return self.decode_kernel.fused_proj_conv_decode(
-            projected_qkvz,
-            projected_ba,
-            **kwargs,
-        )
 
     def packed_decode(
         self,
@@ -1203,55 +1184,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     "(projected_qkvz, projected_ba)"
                 )
             projected_qkvz, projected_ba = mixed_qkv
-            max_batch_size = (
-                self.kernel_dispatcher.fused_proj_conv_decode_max_batch_size
-            )
-            if (
-                self.kernel_dispatcher.supports_fused_proj_conv_decode
-                and replayssm_write_pos is None
-                and (
-                    max_batch_size is None or projected_qkvz.shape[0] <= max_batch_size
-                )
-            ):
-                core_attn_out, z = self.kernel_dispatcher.fused_proj_conv_decode(
+            eligible, eligibility_reason = (
+                can_use_fused_qkvzba_causal_conv1d_update_contiguous(
                     projected_qkvz,
                     projected_ba,
-                    conv_states=conv_states,
-                    ssm_states=ssm_states,
-                    conv_weights=layer.conv_weights,
-                    conv_bias=layer.bias,
-                    activation=layer.activation,
-                    A_log=layer.A_log,
-                    dt_bias=layer.dt_bias,
-                    num_k_heads=layer.num_k_heads,
-                    num_v_heads=layer.num_v_heads,
-                    head_k_dim=layer.head_k_dim,
-                    head_v_dim=layer.head_v_dim,
-                    cache_indices=cache_indices,
-                    query_start_loc=query_start_loc,
-                )
-                self._track_mamba_state_decode(
-                    forward_batch,
                     conv_states,
-                    ssm_states,
-                    cache_indices,
-                    layer.layer_id,
+                    layer.conv_weights,
+                    layer.bias,
+                    activation=layer.activation,
                 )
-                return core_attn_out, z
-
-            if self.kernel_dispatcher.supports_fused_proj_conv_decode:
-                eligible, eligibility_reason = False, "fused_proj_conv_decode_fallback"
-            else:
-                eligible, eligibility_reason = (
-                    can_use_fused_qkvzba_causal_conv1d_update_contiguous(
-                        projected_qkvz,
-                        projected_ba,
-                        conv_states,
-                        layer.conv_weights,
-                        layer.bias,
-                        activation=layer.activation,
-                    )
-                )
+            )
             if eligible:
                 qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
                 fused_backend = "triton_direct_oracle_exact"

@@ -330,20 +330,7 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
     def test_sycl_prefill_defers_gates_and_fallback_computes_them(self):
         kernel = XpuGDNKernel()
         self.assertTrue(kernel.defers_prefill_gates)
-        with patch.object(
-            gdn_xpu.sgl_kernel,
-            "GDN_VERIFY_STRIDED_QKV_BA_SUPPORTED",
-            False,
-            create=True,
-        ):
-            self.assertFalse(kernel.supports_strided_target_verify_qkv)
-        with patch.object(
-            gdn_xpu.sgl_kernel,
-            "GDN_VERIFY_STRIDED_QKV_BA_SUPPORTED",
-            True,
-            create=True,
-        ):
-            self.assertTrue(kernel.supports_strided_target_verify_qkv)
+        self.assertTrue(kernel.supports_strided_target_verify_qkv)
         q = k = v = torch.zeros(1, 100, 1, 2)
         indices = torch.tensor([0], dtype=torch.int32)
         starts = torch.tensor([0, 100], dtype=torch.int32)
@@ -406,25 +393,28 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
                     self.assertIs(kwargs["conv_states"], state)
                     self.assertIs(kwargs["cache_indices"], indices)
 
-    def test_forward_decode_uses_strided_standalone_ops(self):
-        backend = object.__new__(GDNAttnBackend)
+    def test_forward_decode_keeps_projection_views_between_sequential_kernels(self):
+        # Call the unbound method on a namespace carrying only the attributes
+        # that the decode path touches, instead of bypassing the constructor.
+        backend = SimpleNamespace()
         with patch.object(gdn_backend, "is_xpu", return_value=True):
             backend.kernel_dispatcher = GDNKernelDispatcher(
                 LinearAttnKernelBackend.INTEL_XPU,
                 LinearAttnKernelBackend.TRITON,
                 LinearAttnKernelBackend.TRITON,
             )
-        num_decodes, num_k_heads, num_v_heads = 3, 2, 4
+        batch_size, num_k_heads, num_v_heads = 13, 2, 4
         head_k_dim, head_v_dim = 4, 8
-        qkvz_dim = num_k_heads * (
-            2 * head_k_dim + 2 * head_v_dim * (num_v_heads // num_k_heads)
-        )
         conv_dim = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim
-        projected_qkvz = torch.zeros(num_decodes, qkvz_dim)
-        projected_ba = torch.zeros(num_decodes, 2 * num_v_heads)
-        conv_states = torch.zeros(5, conv_dim, 3)
-        ssm_states = torch.zeros(5, num_v_heads, head_v_dim, head_k_dim)
-        indices = torch.tensor([2, -1, -1], dtype=torch.int32)
+        qkvz_dim = conv_dim + num_v_heads * head_v_dim
+        projected_qkvz = torch.zeros(batch_size, qkvz_dim)
+        mixed_qkv = projected_qkvz[:, :conv_dim]
+        projected_ba = torch.zeros(batch_size, 2 * num_v_heads)
+        b = projected_ba[:, :num_v_heads]
+        a = projected_ba[:, num_v_heads:]
+        conv_states = torch.zeros(20, conv_dim, 3)
+        ssm_states = torch.zeros(20, num_v_heads, head_v_dim, head_k_dim)
+        indices = torch.arange(batch_size, dtype=torch.int32)
         backend.state_layer_cache = Mock(
             return_value=SimpleNamespace(
                 conv=(conv_states,),
@@ -436,23 +426,11 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
         )
         backend._track_mamba_state_decode = Mock()
         backend.forward_metadata = SimpleNamespace(
-            query_start_loc=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+            query_start_loc=torch.arange(batch_size + 1, dtype=torch.int32),
             mamba_cache_indices=indices,
             replayssm_write_pos=None,
             replayssm_force_flush=None,
         )
-
-        def split_contiguous(qkvz, ba, *_):
-            mixed_qkv = qkvz[:, :conv_dim].contiguous()
-            z = (
-                qkvz[:, conv_dim:]
-                .contiguous()
-                .view(qkvz.shape[0], num_v_heads, head_v_dim)
-            )
-            b = ba[:, :num_v_heads].contiguous()
-            a = ba[:, num_v_heads:].contiguous()
-            return mixed_qkv, z, b, a
-
         layer = SimpleNamespace(
             layer_id=0,
             num_q_heads=num_k_heads,
@@ -472,72 +450,35 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
         )
 
         with (
-            patch.object(gdn_xpu, "causal_conv1d_update_xpu") as conv,
-            patch.object(gdn_xpu, "gated_delta_rule") as recurrent,
-            patch.object(
-                gdn_backend,
-                "fused_qkvzba_split_reshape_cat_contiguous",
-                side_effect=split_contiguous,
-            ),
             patch.object(
                 gdn_backend,
                 "causal_conv1d_update",
                 side_effect=lambda x, *args, **kwargs: x,
-            ) as fallback_conv,
+            ) as conv,
+            patch.object(gdn_xpu, "gated_delta_rule") as recurrent,
         ):
-            out, z = backend.forward_decode(
+            out = GDNAttnBackend.forward_decode(
+                backend,
                 layer,
-                SimpleNamespace(batch_size=num_decodes),
-                (projected_qkvz, projected_ba),
-                projected_ba,
-                projected_ba,
+                SimpleNamespace(batch_size=batch_size),
+                mixed_qkv,
+                a,
+                b,
             )
-            first_conv_args = conv.call_args.args
-            first_recurrent_args = recurrent.call_args.args
-
-            oversized_batch = 13
-            backend.forward_metadata.query_start_loc = torch.arange(
-                oversized_batch + 1, dtype=torch.int32
-            )
-            backend.forward_metadata.mamba_cache_indices = torch.zeros(
-                oversized_batch, dtype=torch.int32
-            )
-            backend.forward_decode(
-                layer,
-                SimpleNamespace(batch_size=oversized_batch),
-                (
-                    torch.zeros(oversized_batch, qkvz_dim),
-                    torch.zeros(oversized_batch, 2 * num_v_heads),
-                ),
-                torch.zeros(oversized_batch, 2 * num_v_heads),
-                torch.zeros(oversized_batch, 2 * num_v_heads),
-            )
-            second_recurrent_args = recurrent.call_args.args
 
         conv.assert_called_once()
-        fallback_conv.assert_called_once()
-        self.assertEqual(out.shape, (num_decodes, num_v_heads, head_v_dim))
-        self.assertEqual(z.stride(0), qkvz_dim)
-        self.assertEqual(
-            z.untyped_storage().data_ptr(),
-            projected_qkvz.untyped_storage().data_ptr(),
-        )
-        conv_qkv = first_conv_args[0]
-        self.assertFalse(conv_qkv.is_contiguous())
-        self.assertEqual(
-            conv_qkv.untyped_storage().data_ptr(),
-            projected_qkvz.untyped_storage().data_ptr(),
-        )
-        recurrent_args = first_recurrent_args
+        self.assertIs(conv.call_args.args[0], mixed_qkv)
+        self.assertFalse(conv.call_args.args[0].is_contiguous())
+        recurrent.assert_called_once()
+        recurrent_args = recurrent.call_args.args
         self.assertEqual(recurrent_args[1].stride(0), qkvz_dim)
-        self.assertEqual(recurrent_args[10].tolist(), [2, 0, 0])
         self.assertEqual(
-            recurrent_args[4].untyped_storage().data_ptr(),
-            projected_ba.untyped_storage().data_ptr(),
+            recurrent_args[1].untyped_storage().data_ptr(),
+            projected_qkvz.untyped_storage().data_ptr(),
         )
-        self.assertTrue(second_recurrent_args[1].is_contiguous())
-        self.assertEqual(indices.tolist(), [2, -1, -1])
-        self.assertEqual(backend._track_mamba_state_decode.call_count, 2)
+        self.assertEqual(recurrent_args[4].untyped_storage().data_ptr(), b.data_ptr())
+        self.assertEqual(out.shape, (1, batch_size, num_v_heads, head_v_dim))
+        backend._track_mamba_state_decode.assert_called_once()
 
 
 class TestIntelXpuKDADispatch(CustomTestCase):

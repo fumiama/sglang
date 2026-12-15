@@ -1,4 +1,3 @@
-import sgl_kernel
 import torch
 from sgl_kernel import gated_delta_rule, gated_delta_rule_verify
 from sgl_kernel.mamba import causal_conv1d_update_verify_xpu, causal_conv1d_update_xpu
@@ -58,77 +57,12 @@ class XpuGDNKernel(TritonGDNKernel):
     supports_request_scratch = False
 
     supports_packed_decode = False
-    supports_fused_proj_conv_decode = True
-    # The strided Conv1D/recurrence route is parity-validated through TP4/B12.
-    fused_proj_conv_decode_max_batch_size = 12
+    supports_strided_target_verify_qkv = True
     defers_prefill_gates = True
 
-    @property
-    def supports_strided_target_verify_qkv(self) -> bool:
-        return getattr(sgl_kernel, "GDN_VERIFY_STRIDED_QKV_BA_SUPPORTED", False)
-
-    def _tokens(self, x: torch.Tensor) -> torch.Tensor:
-        tokens = x.reshape(-1, x.shape[-2], x.shape[-1])
-        if tokens.shape[0] > self.fused_proj_conv_decode_max_batch_size:
-            return tokens.contiguous()
-        return tokens
-
-    def fused_proj_conv_decode(
-        self,
-        projected_qkvz: torch.Tensor,
-        projected_ba: torch.Tensor,
-        *,
-        conv_states: torch.Tensor,
-        ssm_states: torch.Tensor,
-        conv_weights: torch.Tensor,
-        conv_bias: torch.Tensor | None,
-        activation: str,
-        A_log: torch.Tensor,
-        dt_bias: torch.Tensor,
-        num_k_heads: int,
-        num_v_heads: int,
-        head_k_dim: int,
-        head_v_dim: int,
-        cache_indices: torch.Tensor,
-        query_start_loc: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        num_decodes = projected_qkvz.shape[0]
-        q_dim = num_k_heads * head_k_dim
-        k_dim = q_dim
-        v_dim = num_v_heads * head_v_dim
-        mixed_qkv = projected_qkvz[:, : q_dim + k_dim + v_dim]
-        z = projected_qkvz[:, q_dim + k_dim + v_dim :].view(
-            num_decodes, num_v_heads, head_v_dim
-        )
-        b = projected_ba[:, :num_v_heads]
-        a = projected_ba[:, num_v_heads:]
-
-        causal_conv1d_update_xpu(
-            mixed_qkv,
-            conv_states,
-            conv_weights,
-            conv_bias,
-            activation,
-            conv_state_indices=cache_indices.clamp(min=0),
-        )
-        query = mixed_qkv[:, :q_dim].view(num_decodes, num_k_heads, head_k_dim)
-        key = mixed_qkv[:, q_dim : q_dim + k_dim].view(
-            num_decodes, num_k_heads, head_k_dim
-        )
-        value = mixed_qkv[:, q_dim + k_dim :].view(num_decodes, num_v_heads, head_v_dim)
-        core_attn_out = self.decode(
-            query,
-            key,
-            value,
-            a,
-            b,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            ssm_states=ssm_states,
-            cache_indices=cache_indices,
-            query_start_loc=query_start_loc,
-        )
-        return core_attn_out, z
+    @staticmethod
+    def _tokens(x: torch.Tensor) -> torch.Tensor:
+        return x.reshape(-1, x.shape[-2], x.shape[-1])
 
     def decode(
         self,

@@ -39,11 +39,6 @@ class LinearAttnKernelBase(ABC):
     # pool's own slot pitch, so an envelope-strided pool needs no packed copy.
     extend_honors_slot_pitch: bool = False
 
-    # True when the kernel can run projection unpack + Conv1D + recurrence for
-    # plain decode directly from (projected_qkvz, projected_ba).
-    supports_fused_proj_conv_decode: bool = False
-    fused_proj_conv_decode_max_batch_size: int | None = None
-
     @abstractmethod
     def decode(
         self,
