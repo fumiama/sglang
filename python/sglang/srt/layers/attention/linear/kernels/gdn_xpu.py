@@ -54,6 +54,9 @@ def causal_conv1d_update_xpu_dispatch(
 class XpuGDNKernel(TritonGDNKernel):
     """Standalone SYCL GDN recurrence, with Triton for unsupported prefill modes."""
 
+    # Its XPU verify kernels keep batch-position scratch.
+    supports_request_scratch = False
+
     supports_packed_decode = False
     supports_fused_proj_conv_decode = True
     # The strided Conv1D/recurrence route is parity-validated through TP4/B12.
