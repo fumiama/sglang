@@ -1041,7 +1041,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
         )
         use_xpu_strided_target_verify = (
-            self._use_xpu_fused_gdn_decode
+            _is_xpu
             and forward_batch.forward_mode.is_target_verify()
             and isinstance(projected_states_qkvz, torch.Tensor)
             and isinstance(projected_states_ba, torch.Tensor)
